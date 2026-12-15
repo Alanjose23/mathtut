@@ -1,5 +1,6 @@
 import json
 import re
+from collections.abc import Sequence
 from decimal import Decimal
 
 import numpy as np
@@ -11,17 +12,20 @@ from receipt_extract.schema import Receipt
 
 
 def parse_amount(text) -> Decimal | None:
-    """'43.636' -> 43636, '30,000' -> 30000, 'RM 9.00' -> 9.00, '1.234,50' -> 1234.50.
+    """'43.636' -> 43636, '30,000' -> 30000, 'RM 9.00' -> 9.00, '1.234,50' -> 1234.50,
+    'Rp. 30.000' / '30.000,-' / '18 000' -> 30000 / 30000 / 18000, '-1,000' / '(1.000)' -> -1000.
     A dot or comma followed by exactly three digits is read as a thousands separator,
     which is right for CORD (Indonesian rupiah) but wrong for 3-decimal currencies."""
     if text is None:
         return None
-    s = re.sub(r"[^\d.,\-]", "", str(text))
-    negative = s.startswith("-")
-    s = s.lstrip("-")
+    # Drop a currency abbreviation's dot ('Rp.'), then everything but digits, separators, '-' and
+    # parentheses. Spaces vanish, so '18 000' reads as 18000.
+    s = re.sub(r"[^\d.,()\-]", "", re.sub(r"(?<=[^\W\d_])[.,]", "", str(text)))
+    negative = s.startswith(("-", "("))
+    s = s.lstrip("-(").rstrip(".,-)")  # a trailing '-', ',-' or '.-' means "no cents", not negative
     if re.fullmatch(r"\d{1,3}([.,]\d{3})+", s):
         value = Decimal(re.sub(r"[.,]", "", s))
-    elif m := re.fullmatch(r"(\d{1,3}(?:[.,]\d{3})*|\d+)[.,](\d{1,2})", s):
+    elif m := re.fullmatch(r"(\d{1,3}(?:[.,]\d{3})*|\d*)[.,](\d{1,2})", s):
         value = Decimal(re.sub(r"[.,]", "", m.group(1)) + "." + m.group(2))
     elif re.fullmatch(r"\d+", s):
         value = Decimal(s)
@@ -56,13 +60,13 @@ def line_item_f1(pred_items: list[dict], gold_items: list[dict], min_name_simila
     if not pred_items or not gold_items:
         score = float(not pred_items and not gold_items)
         return {"precision": score, "recall": score, "f1": score}
-    sim = np.array([[Levenshtein.normalized_similarity(normalize_text(p["description"]),
-                                                       normalize_text(g["description"]))
+    sim = np.array([[Levenshtein.normalized_similarity(normalize_text(p.get("description")),
+                                                       normalize_text(g.get("description")))
                      for g in gold_items] for p in pred_items])
     rows, cols = linear_sum_assignment(-sim)  # maximize total name similarity
     correct = sum(1 for r, c in zip(rows, cols, strict=True)
                   if sim[r, c] >= min_name_similarity
-                  and parse_amount(pred_items[r]["amount"]) == parse_amount(gold_items[c]["amount"]))
+                  and parse_amount(pred_items[r].get("amount")) == parse_amount(gold_items[c].get("amount")))
     precision, recall = correct / len(pred_items), correct / len(gold_items)
     f1 = 2 * precision * recall / (precision + recall) if correct else 0.0
     return {"precision": precision, "recall": recall, "f1": f1}
@@ -72,35 +76,88 @@ def _first(value):
     return value[0] if isinstance(value, list) and value else value
 
 
+def _cord_item(m: dict) -> dict:
+    nm = m.get("nm", "")
+    # a name split over two printed lines comes as a list; 'itemsubtotal' is the line total when no 'price'
+    return {"description": " ".join(nm) if isinstance(nm, list) else nm, "quantity": _first(m.get("cnt")),
+            "amount": _first(m.get("price", m.get("itemsubtotal")))}
+
+
 def cord_gold(ground_truth: str) -> dict:
-    """Map one CORD v2 'ground_truth' string onto this project's field names."""
+    """Map one CORD v2 'ground_truth' string onto this project's field names.
+    A nested 'sub' item becomes its own line item only if it has a name and a non-zero price: those are
+    charged add-ons ('PEARL (R) 4,000') that the subtotal includes; zero-price subs are options."""
     gt = json.loads(ground_truth)["gt_parse"]
     menu = gt.get("menu", [])
     if isinstance(menu, dict):  # single-item receipts store a dict instead of a list
         menu = [menu]
+    items = []
+    for m in menu:
+        subs = m.get("sub", [])
+        items.append(_cord_item(m))
+        items += [_cord_item(s) for s in ([subs] if isinstance(subs, dict) else subs)
+                  if s.get("nm") and parse_amount(_first(s.get("price")))]
     sub_total = _first(gt.get("sub_total")) or {}
     total = _first(gt.get("total")) or {}
     return {
-        "line_items": [{"description": _first(m.get("nm", "")), "quantity": _first(m.get("cnt")),
-                        "amount": _first(m.get("price"))} for m in menu],
+        "line_items": items,
         "subtotal": _first(sub_total.get("subtotal_price")),
         "tax": _first(sub_total.get("tax_price")),
         "total": _first(total.get("total_price")),
     }
 
 
-def validation_problems(r: Receipt, tolerance: Decimal = Decimal("0.01")) -> list[str]:
-    """Arithmetic checks. Run them on the gold labels first: discounts, service charges
-    and rounding make real receipts fail rules that look obviously true."""
-    problems = []
+RULES: tuple[str, ...] = ("missing_total", "items_vs_subtotal", "subtotal_tax_total", "unreadable_date")
+
+
+def _close(a: Decimal, b: Decimal) -> bool:
+    """Equal up to rounding: per-line tax rounding leaves a unit or so, well under 0.1%."""
+    return abs(a - b) <= max(Decimal("0.01"), abs(b) / 1000)
+
+
+def validation_problems(r: Receipt, rules=RULES) -> dict[str, str]:
+    """Arithmetic checks: rule name -> message, failed rules only. Run them on the gold labels first:
+    discounts, service charges and rounding make real receipts fail rules that look obviously true."""
     total, subtotal, tax = parse_amount(r.total), parse_amount(r.subtotal), parse_amount(r.tax)
     items = [parse_amount(i.amount) for i in r.line_items]
+    problems = {}
     if total is None:
-        problems.append("missing total")
-    if items and None not in items and subtotal is not None and abs(sum(items) - subtotal) > tolerance:
-        problems.append(f"line items add up to {sum(items)}, but subtotal says {subtotal}")
-    if subtotal is not None and total is not None and abs(subtotal + (tax or 0) - total) > tolerance:
-        problems.append(f"subtotal + tax = {subtotal + (tax or 0)}, but total says {total}")
+        problems["missing_total"] = "missing total"
+    # with tax-inclusive prices the items add up to the total, not to the net subtotal
+    if (items and None not in items and subtotal is not None and not _close(sum(items), subtotal)
+            and not (total is not None and _close(sum(items), total))):
+        problems["items_vs_subtotal"] = f"line items add up to {sum(items)}, but subtotal says {subtotal}"
+    if subtotal is not None and total is not None and not _close(subtotal + (tax or 0), total):
+        problems["subtotal_tax_total"] = f"subtotal + tax = {subtotal + (tax or 0)}, but total says {total}"
     if r.date is not None and normalize_date(r.date) is None:
-        problems.append("date is unreadable")
-    return problems
+        problems["unreadable_date"] = "date is unreadable"
+    return {rule: msg for rule, msg in problems.items() if rule in rules}
+
+
+AMOUNT_FIELDS = ("subtotal", "tax", "total")
+TEXT_FIELDS = ("merchant_name", "merchant_address")
+
+
+def score_document(pred: Receipt | None, gold: dict, fields: Sequence[str],
+                   dayfirst: bool = True) -> dict[str, float]:
+    """Per-field scores for one document. A failed extraction (pred None) scores 0.0 on every key."""
+    r = Receipt() if pred is None else pred
+    scores = {}
+    for f in fields:
+        p, g = getattr(r, f, None), gold.get(f)
+        if f in AMOUNT_FIELDS:
+            scores[f] = float(parse_amount(p) == parse_amount(g))
+        elif f in TEXT_FIELDS:
+            scores[f] = float(normalize_text(p) == normalize_text(g))
+            scores[f + "_soft"] = text_score(p, g)
+        elif f == "date":
+            scores[f] = float(normalize_date(p, dayfirst) == normalize_date(g, dayfirst))
+        elif f == "line_items":
+            f1 = line_item_f1([i.model_dump() for i in p], g or [])
+            scores |= {"line_items_f1": f1["f1"], "line_items_precision": f1["precision"],
+                       "line_items_recall": f1["recall"]}
+        else:
+            raise ValueError(f"unknown field {f!r}")
+    exact = [v for k, v in scores.items() if not k.endswith(("_soft", "_precision", "_recall"))]
+    scores["all_correct"] = float(all(v == 1.0 for v in exact))
+    return dict.fromkeys(scores, 0.0) if pred is None else scores

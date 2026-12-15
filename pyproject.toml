@@ -8,14 +8,12 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "anthropic>=2.21.0",
-    "datasets>=5.2.0",
     "fastapi>=0.168.1",
     "numpy>=2.4.6",
     "pillow>=13.0.0",
     "pydantic>=2.14.4",
     "pytesseract>=0.3.13",
     "python-dateutil>=4.0.0",
-    "python-multipart>=0.0.34",
     "rapidfuzz>=3.14.7",
     "scipy>=1.17.1",
     "uvicorn>=0.57.0",
@@ -26,12 +24,18 @@ requires = ["uv_build>=0.12.2,<0.13.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
+data = [
+    "huggingface-hub>=2.7.0",
+    "pyarrow>=26.0.1",
+]
 dev = [
+    {include-group = "data"},
     "httpx>=0.29.0",
     "pytest>=9.2.0",
     "ruff>=0.17.7",
 ]
 eval = [
+    {include-group = "data"},
     "matplotlib>=3.11.2",
     "mlflow>=3.18.1",
 ]
@@ -44,3 +48,4 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # app/ sits at the repo root, outside src/

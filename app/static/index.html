@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Receipt extraction: three pipelines compared</title>
+<style>
+  body { font-family: system-ui, sans-serif; line-height: 1.4; max-width: 75rem; margin: 0 auto; padding: 1rem; }
+  .banner { background: #fff4d6; border: 2px solid #8a6100; padding: .75rem 1rem; }
+  .columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1rem; }
+  .column { border: 1px solid #999; padding: 0 1rem 1rem; }
+  .fail { color: #a50e0e; font-weight: bold; }
+  .ok { color: #1d6b2c; }
+  dt { font-weight: bold; }
+  dd { margin: 0 0 .5rem; }
+  table { border-collapse: collapse; margin: .5rem 0; }
+  th, td { border: 1px solid #bbb; padding: .2rem .4rem; text-align: left; }
+  .item { border-top: 3px solid #333; margin-top: 1.5rem; }
+  .item img { max-width: 100%; max-height: 40rem; }
+  label { display: block; font-weight: bold; margin-top: .5rem; }
+  input[type=text], textarea { width: 100%; box-sizing: border-box; }
+  button { margin-top: .5rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Receipt extraction: three pipelines compared</h1>
+  <nav><a href="#upload-h">Upload</a> · <a href="#review-h">Review queue</a></nav>
+</header>
+<main>
+  <p class="banner" role="note"><strong>Don't upload receipts with personal information.</strong>
+    Images are processed in memory and never stored on disk. A flagged receipt stays in memory only until
+    a reviewer saves a correction.</p>
+
+  <section aria-labelledby="upload-h">
+    <h2 id="upload-h">Upload a receipt</h2>
+    <form id="upload-form">
+      <label for="file">Receipt image (JPEG or PNG, at most 5 MB)</label>
+      <input type="file" id="file" accept="image/jpeg,image/png" required>
+      <button type="submit">Extract</button>
+    </form>
+    <p id="upload-status" role="status" aria-live="polite"></p>
+    <div id="columns" class="columns"></div>
+  </section>
+
+  <section aria-labelledby="review-h">
+    <h2 id="review-h">Review queue</h2>
+    <p>A receipt lands here when a check fails or the pipelines disagree on the total. Each saved correction
+      becomes a new label, and the image is deleted.</p>
+    <form id="queue-form">
+      <label for="token">Reviewer token</label>
+      <input type="password" id="token" autocomplete="off" required>
+      <button type="submit">Load queue</button>
+    </form>
+    <p id="review-status" role="status" aria-live="polite"></p>
+    <div id="queue"></div>
+  </section>
+</main>
+<script>
+"use strict";
+// Extracted text comes from a model reading an untrusted image: only ever set textContent, never innerHTML.
+const FIELDS = ["merchant_name", "merchant_address", "date", "subtotal", "tax", "total"];
+const NAMES = {A: "A: PaddleOCR-VL + LLM", B: "B: vision model, image to JSON", C: "C: Tesseract + LLM"};
+let token = "";
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+const label = (name) => name.replaceAll("_", " ");
+const auth = () => ({Authorization: `Bearer ${token}`});
+
+async function api(url, options = {}) {
+  const res = await fetch(url, options);
+  const body = (res.headers.get("content-type") || "").includes("json") ? await res.json() : null;
+  if (!res.ok) throw new Error(typeof body?.detail === "string" ? body.detail : `Request failed (${res.status}).`);
+  return body;
+}
+
+function itemsTable(items) {
+  if (!items.length) return el("p", "Line items: none");
+  const table = el("table");
+  table.append(el("caption", "Line items"));
+  const head = el("tr");
+  for (const h of ["Description", "Qty", "Amount"]) {
+    const th = el("th", h);
+    th.scope = "col";
+    head.append(th);
+  }
+  table.append(head);
+  for (const it of items) {
+    const tr = el("tr");
+    for (const v of [it.description, it.quantity, it.amount]) tr.append(el("td", v ?? ""));
+    table.append(tr);
+  }
+  return table;
+}
+
+function renderColumn(c) {
+  const box = el("section", null, "column");
+  box.append(el("h3", NAMES[c.pipeline]));
+  if (c.skipped) {
+    box.append(el("p", `Not run: ${c.skipped}.`));
+    return box;
+  }
+  if (c.error) box.append(el("p", `Error: ${c.error}`, "fail"));
+  if (c.receipt) {
+    const dl = el("dl");
+    for (const f of FIELDS) dl.append(el("dt", label(f)), el("dd", c.receipt[f] ?? "(none)"));
+    box.append(dl, itemsTable(c.receipt.line_items));
+    const problems = Object.values(c.problems ?? {});
+    const ul = el("ul");
+    for (const p of problems) ul.append(el("li", `Failed check: ${p}`, "fail"));
+    if (!problems.length) ul.append(el("li", "All checks passed", "ok"));
+    box.append(el("h4", "Checks"), ul);
+  }
+  if (c.cost_usd != null) box.append(el("p", `Cost: $${c.cost_usd.toFixed(4)} · Time: ${c.latency_s.toFixed(1)} s`));
+  return box;
+}
+
+document.getElementById("upload-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.target.querySelector("button");
+  const status = document.getElementById("upload-status");
+  const columns = document.getElementById("columns");
+  columns.replaceChildren();
+  status.textContent = "Running the three pipelines…";
+  button.disabled = true;
+  try {
+    const result = await api("/api/extract", {method: "POST", body: document.getElementById("file").files[0]});
+    columns.replaceChildren(...result.columns.map(renderColumn));
+    status.textContent = !result.reasons.length ? "No problems found."
+      : `Flagged: ${result.reasons.join("; ")}.` + (result.review_id ? " Sent to the review queue." : "");
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function parseItems(text) {
+  return text.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
+    const [description, quantity, amount] = line.split("|").map((s) => s.trim());
+    return {description, quantity: quantity || null, amount: amount || null};
+  });
+}
+
+function renderItem(item) {
+  const box = el("article", null, "item");
+  box.append(el("h3", `Receipt ${item.id.slice(0, 8)}`));
+  box.append(el("p", `Flagged because: ${item.reasons.join("; ")}`, "fail"));
+  const img = el("img");
+  img.alt = "The uploaded receipt";
+  fetch(`/api/review/${item.id}/image`, {headers: auth()})
+    .then((res) => res.ok ? res.blob() : null)
+    .then((blob) => { if (blob) img.src = URL.createObjectURL(blob); });
+  const columns = el("div", null, "columns");
+  columns.append(...item.columns.map(renderColumn));
+  box.append(img, columns);
+
+  const form = el("form");
+  form.append(el("h4", "Corrected fields"));
+  const start = item.columns.find((c) => c.receipt)?.receipt ?? {line_items: []};
+  for (const f of FIELDS) {
+    const input = el("input");
+    input.type = "text";
+    input.id = `${item.id}-${f}`;
+    input.name = f;
+    input.value = start[f] ?? "";
+    const lab = el("label", label(f));
+    lab.htmlFor = input.id;
+    form.append(lab, input);
+  }
+  const area = el("textarea");
+  area.id = `${item.id}-line_items`;
+  area.name = "line_items";
+  area.rows = 6;
+  area.value = start.line_items.map((i) => [i.description, i.quantity ?? "", i.amount ?? ""].join(" | ")).join("\n");
+  const lab = el("label", "Line items, one per line: description | quantity | amount");
+  lab.htmlFor = area.id;
+  const save = el("button", "Save correction");
+  save.type = "submit";
+  const msg = el("p");
+  msg.setAttribute("role", "status");
+  form.append(lab, area, save, msg);
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const receipt = {line_items: parseItems(data.get("line_items"))};
+    for (const f of FIELDS) receipt[f] = data.get(f).trim() || null;
+    try {
+      await api(`/api/review/${item.id}`, {
+        method: "POST", headers: {...auth(), "Content-Type": "application/json"}, body: JSON.stringify(receipt),
+      });
+      URL.revokeObjectURL(img.src);
+      box.replaceChildren(el("p", `Saved receipt ${item.id.slice(0, 8)} as a new label. Its image was deleted.`, "ok"));
+    } catch (err) {
+      msg.textContent = err.message;
+    }
+  });
+  box.append(form);
+  return box;
+}
+
+document.getElementById("queue-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  token = document.getElementById("token").value;
+  const status = document.getElementById("review-status");
+  const queue = document.getElementById("queue");
+  try {
+    const items = await api("/api/review", {headers: auth()});
+    queue.replaceChildren(...items.map(renderItem));
+    status.textContent = `${items.length} receipt(s) waiting for review.`;
+  } catch (err) {
+    queue.replaceChildren();
+    status.textContent = err.message;
+  }
+});
+</script>
+</body>
+</html>
