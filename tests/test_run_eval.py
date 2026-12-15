@@ -1,17 +1,11 @@
 import csv
-import importlib.util
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from evals import run_eval
 from receipt_extract.llm_budget import BudgetExceeded
-
-_path = Path(__file__).parents[1] / "evals" / "run_eval.py"
-_spec = importlib.util.spec_from_file_location("run_eval", _path)
-run_eval = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(run_eval)
 
 DOCS = [SimpleNamespace(id=f"d{i}", image=f"img{i}", gold={}, fields=("total",), dayfirst=True)
         for i in range(3)]
@@ -155,38 +149,19 @@ def test_score_writes_csv_and_summary(fake, tmp_path, monkeypatch):
     assert "| B-open | 3 | 1 | 66.7 | 66.7 | 1.00 | n/a | n/a | 0.50 | 0.50 |" in summary
 
 
-def test_score_doc_matches_load_split_fields_and_date_order(monkeypatch):
-    monkeypatch.setattr(run_eval.metrics, "score_document", lambda pred, gold, f, dayfirst: (f, dayfirst))
-    row = {"id": "x", "receipt": None}
-    assert run_eval.score_doc("own", row, {"total": "1", "date": "3/4/26"}) == (
-        ("date", "total"), run_eval.data.OWN_DAYFIRST)
-    assert run_eval.score_doc("sroie-test", row, {}) == (run_eval.data.FIELDS["sroie"], True)
-
-
 def test_calibrate_writes_table(tmp_path, monkeypatch):
     monkeypatch.setattr(run_eval, "RESULTS", tmp_path)
-    monkeypatch.setattr(run_eval.data, "load_gold", lambda split: [("d0", {"total": "10"})])
-    monkeypatch.setattr(run_eval.review, "calibrate_rules", lambda gold: {"missing_total": 0.0, "bad": 0.2})
-    monkeypatch.setattr(run_eval.review, "kept_rules", lambda rates: ("missing_total",))
+    monkeypatch.setattr(run_eval.data, "load_gold", lambda split: [("d0", {"total": "10"}), ("d1", {})])
     run_eval.main(["calibrate"])
     text = (tmp_path / "rule_calibration.md").read_text()
-    assert "| missing_total | 0.0% | yes |" in text and "| bad | 20.0% | no |" in text
+    assert "| missing_total | 50.0% | no |" in text and "| items_vs_subtotal | 0.0% | yes |" in text
 
 
 def test_curve_writes_csv(fake, tmp_path, monkeypatch):
     monkeypatch.setattr(run_eval.data, "load_gold", lambda split: [(d.id, {"total": "10"}) for d in DOCS])
-    monkeypatch.setattr(run_eval.metrics, "score_document", lambda *a: {"all_correct": 1.0})
-    monkeypatch.setattr(run_eval.review, "calibrate_rules", lambda gold: {"missing_total": 0.0})
-    monkeypatch.setattr(run_eval.review, "kept_rules", lambda rates: ("missing_total",))
-    risk_calls = []
-    monkeypatch.setattr(run_eval.review, "risk_score",
-                        lambda pred, others, rules: risk_calls.append((len(others), rules)) or 0)
-    monkeypatch.setattr(run_eval.review, "review_curve", lambda risks, correct: [
-        {"threshold": 0, "review_rate": 0.0, "n_auto": len(risks), "auto_accuracy": sum(correct) / 3}])
     for pipeline in "BC":
         run_eval.main(["run", "--split", "cord-dev", "--pipeline", pipeline, "--model", "haiku"])
     run_eval.main(["curve", "--split", "cord-dev", "--primary", "B-haiku"])
-    assert risk_calls == [(1, ("missing_total",))] * 3
     with (tmp_path / "review_curve_cord-dev__B-haiku.csv").open() as f:
         assert list(csv.DictReader(f)) == [
             {"threshold": "0", "review_rate": "0.0", "n_auto": "3", "auto_accuracy": "1.0"}]

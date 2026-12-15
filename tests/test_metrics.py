@@ -111,7 +111,6 @@ def test_validation_problems():
         "items_vs_subtotal": "line items add up to 16000, but subtotal says 15000",
         "unreadable_date": "date is unreadable",
     }
-    assert set(validation_problems(_receipt(total="20.000"))) == {"subtotal_tax_total"}
     assert set(validation_problems(bad, rules=("missing_total",))) == {"missing_total"}
     assert set(validation_problems(Receipt())) == {"missing_total"} and "missing_total" in RULES
 

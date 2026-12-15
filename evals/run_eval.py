@@ -17,12 +17,13 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
+
 from receipt_extract import data, metrics, pipelines, review
 from receipt_extract.llm_budget import BudgetExceeded
 from receipt_extract.schema import Receipt
 
 RESULTS = Path(__file__).resolve().parent / "results"
-OCR_ENGINE = {"A": "paddle", "C": "tesseract"}
 
 
 def read_jsonl(path: Path) -> dict[str, dict]:
@@ -65,7 +66,7 @@ def cmd_ocr(args) -> None:
 def cmd_run(args) -> None:
     path = RESULTS / "raw" / f"{args.split}__{args.pipeline}-{args.model}.jsonl"
     done = read_jsonl(path)
-    engine = OCR_ENGINE.get(args.pipeline)
+    engine = pipelines.OCR_ENGINE.get(args.pipeline)
     ocr_rows = read_jsonl(ocr_path(engine, args.split)) if engine else {}
     llm = pipelines.make_llm(args.model, args.budget)
     n = 0
@@ -107,12 +108,6 @@ def score_doc(split: str, row: dict, gold: dict) -> dict[str, float]:
     return metrics.score_document(to_receipt(row), gold, fields, dayfirst)
 
 
-def percentile(values: list[float], pct: int) -> float:
-    if len(values) == 1:
-        return values[0]
-    return statistics.quantiles(values, n=100, method="inclusive")[pct - 1]
-
-
 def run_stats(pipeline: str, model: str, rows: list[dict], scores: list[dict], gpu_usd_per_hour):
     """Means of every score column plus cost per 1,000 pages and latency percentiles."""
     stats = {"n": len(rows), "errors": sum(bool(r["error"]) for r in rows)}
@@ -131,7 +126,7 @@ def run_stats(pipeline: str, model: str, rows: list[dict], scores: list[dict], g
     stats["usd_per_1k_gpu"] = gpu
     stats["usd_per_1k_total"] = None if gpu is None else stats["usd_per_1k_hosted"] + gpu
     latencies = [r["latency_s"] for r in rows]
-    stats["p50_latency_s"], stats["p95_latency_s"] = percentile(latencies, 50), percentile(latencies, 95)
+    stats["p50_latency_s"], stats["p95_latency_s"] = np.percentile(latencies, [50, 95]).tolist()
     return stats
 
 

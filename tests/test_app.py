@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app import main  # noqa: E402
-from receipt_extract import metrics, pipelines
+from receipt_extract import pipelines
 from receipt_extract.llm_budget import BudgetExceeded
 from receipt_extract.schema import Receipt
 
@@ -45,8 +45,6 @@ def client(monkeypatch, tmp_path):
     receipts = dict(FLAGGED)
     monkeypatch.setattr(pipelines, "extract",
                         lambda col, image, llm: pipelines.Extraction(receipts[col], 0.001, 0.5, 100, 50))
-    monkeypatch.setattr(metrics, "validation_problems",
-                        lambda r: {} if r.total else {"missing_total": "missing total"})
     c = TestClient(main.app)
     c.receipts = receipts  # tests swap what the fake pipelines return
     return c

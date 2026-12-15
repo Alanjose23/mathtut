@@ -39,7 +39,7 @@ def test_manifest_built_once_then_read_back(fake_hf, monkeypatch):
     monkeypatch.setattr(data, "build_manifest", lambda name: pytest.fail("manifest should be read back"))
     assert data.load_gold("cord-dev") == gold
     [doc] = data.load_split("cord-dev", limit=1)
-    assert (doc.id, doc.image.size, doc.fields) == ("cord-dev-000", (8, 12), data.FIELDS["cord"])
+    assert (doc.id, doc.image.size) == ("cord-dev-000", (8, 12))
 
 
 def test_sroie_picks_sorted_ids_without_mirror_labels_and_finds_images(fake_hf):
@@ -49,7 +49,6 @@ def test_sroie_picks_sorted_ids_without_mirror_labels_and_finds_images(fake_hf):
                           "total": "9.00"}
     docs = list(data.load_split("sroie-test", limit=2))
     assert [d.image.size for d in docs] == [(12, 10), (13, 10)]  # X1 is parquet row 2, X2 row 3
-    assert docs[0].fields == data.FIELDS["sroie"] and docs[0].dayfirst
 
 
 def test_committed_cord_manifests():
@@ -67,8 +66,7 @@ def test_own_split(tmp_path, monkeypatch):
     (tmp_path / "labels.jsonl").write_text(
         json.dumps({"id": "own-001", "gold": {"total": "$1.29", "date": "03/14/2026"}}) + "\n\n")
     [doc] = data.load_split("own")
-    assert (doc.id, doc.fields, doc.image.size) == ("own-001", ("date", "total"), (20, 30))
-    assert doc.dayfirst is False
+    assert (doc.id, doc.image.size) == ("own-001", (20, 30))
     (tmp_path / "labels.jsonl").write_text(json.dumps({"id": "own-002", "gold": {"totl": "1"}}))
     with pytest.raises(ValueError, match="totl"):
         data.load_gold("own")

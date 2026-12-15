@@ -107,7 +107,7 @@ def cord_gold(ground_truth: str) -> dict:
     }
 
 
-RULES: tuple[str, ...] = ("missing_total", "items_vs_subtotal", "subtotal_tax_total", "unreadable_date")
+RULES: tuple[str, ...] = ("missing_total", "items_vs_subtotal", "unreadable_date")
 
 
 def _close(a: Decimal, b: Decimal) -> bool:
@@ -118,7 +118,7 @@ def _close(a: Decimal, b: Decimal) -> bool:
 def validation_problems(r: Receipt, rules=RULES) -> dict[str, str]:
     """Arithmetic checks: rule name -> message, failed rules only. Run them on the gold labels first:
     discounts, service charges and rounding make real receipts fail rules that look obviously true."""
-    total, subtotal, tax = parse_amount(r.total), parse_amount(r.subtotal), parse_amount(r.tax)
+    total, subtotal = parse_amount(r.total), parse_amount(r.subtotal)
     items = [parse_amount(i.amount) for i in r.line_items]
     problems = {}
     if total is None:
@@ -127,8 +127,6 @@ def validation_problems(r: Receipt, rules=RULES) -> dict[str, str]:
     if (items and None not in items and subtotal is not None and not _close(sum(items), subtotal)
             and not (total is not None and _close(sum(items), total))):
         problems["items_vs_subtotal"] = f"line items add up to {sum(items)}, but subtotal says {subtotal}"
-    if subtotal is not None and total is not None and not _close(subtotal + (tax or 0), total):
-        problems["subtotal_tax_total"] = f"subtotal + tax = {subtotal + (tax or 0)}, but total says {total}"
     if r.date is not None and normalize_date(r.date) is None:
         problems["unreadable_date"] = "date is unreadable"
     return {rule: msg for rule, msg in problems.items() if rule in rules}

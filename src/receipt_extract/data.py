@@ -45,9 +45,6 @@ OWN_DAYFIRST = False  # the author's receipts are North American (month-first da
 class Doc:
     id: str
     image: Image.Image
-    gold: dict
-    fields: tuple[str, ...]
-    dayfirst: bool
 
 
 def _parquet(name: str) -> str:
@@ -100,12 +97,9 @@ def load_gold(name: str) -> list[tuple[str, dict]]:
 def load_split(name: str, limit: int | None = None) -> Iterator[Doc]:
     """Docs in manifest order; each image is decoded only when its Doc is reached."""
     if name == "own":
-        return (Doc(r["id"], ImageOps.exif_transpose(Image.open(OWN / "images" / f"{r['id']}.jpg")),
-                    r["gold"], tuple(f for f in FIELDS["own"] if f in r["gold"]), OWN_DAYFIRST)
+        return (Doc(r["id"], ImageOps.exif_transpose(Image.open(OWN / "images" / f"{r['id']}.jpg")))
                 for r in _own_labels()[:limit])
     rows = _manifest(name)[:limit]
     # Each parquet file is one or a few row groups, so reading the image column once is as lazy as it gets.
     images = pq.read_table(_parquet(name), columns=["image"]).column("image")
-    return (Doc(r["id"], Image.open(io.BytesIO(images[r["row"]]["bytes"].as_py())), r["gold"],
-                FIELDS[name.split("-")[0]], True)
-            for r in rows)
+    return (Doc(r["id"], Image.open(io.BytesIO(images[r["row"]]["bytes"].as_py()))) for r in rows)

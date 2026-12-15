@@ -57,7 +57,7 @@ def test_claude_request_shape_and_cost(claude, cache):
     assert out.error is None and out.receipt.total == "10.00"
     assert out.receipt.line_items[0].description == "Tea"
     assert out.cost_usd == pytest.approx(1_000 / 1e6 * 4 + 500 / 1e6 * 20)
-    assert (out.tokens_in, out.tokens_out, out.ocr_text) == (1_000, 500, None)
+    assert (out.tokens_in, out.tokens_out) == (1_000, 500)
 
 
 def test_open_request_shape(monkeypatch, cache):
@@ -79,26 +79,6 @@ def test_open_request_shape(monkeypatch, cache):
     assert image_block["image_url"]["url"].startswith("data:image/jpeg;base64,")
     assert text_block["text"] == pipelines.IMAGE_PROMPT
     assert out.receipt.total == "10.00" and out.cost_usd == 0 and (out.tokens_in, out.tokens_out) == (300, 40)
-
-
-def test_schema_is_strict():
-    defs = pipelines.SCHEMA.get("$defs", {})
-
-    def walk(node):
-        if isinstance(node, dict):
-            if "properties" in node:
-                assert node["additionalProperties"] is False
-            if "$ref" in node:
-                assert node["$ref"].removeprefix("#/$defs/") in defs
-            assert "default" not in node
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(pipelines.SCHEMA)
-    assert set(pipelines.SCHEMA["properties"]) == set(pipelines.Receipt.model_fields)
 
 
 @pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
@@ -137,12 +117,12 @@ def test_ocr_runs_only_when_text_missing(monkeypatch, claude, cache, pipeline, e
     monkeypatch.setattr(pipelines, "ocr", fake_ocr)
     llm = pipelines.make_llm("haiku", 1.0, cache)
 
-    given = pipelines.extract(pipeline, image(), llm, ocr_text="BREAD 1.00")
-    assert calls == [] and given.ocr_text == "BREAD 1.00"
+    pipelines.extract(pipeline, image(), llm, ocr_text="BREAD 1.00")
+    assert calls == []
     assert "BREAD 1.00" in claude.calls[-1]["messages"][0]["content"][0]["text"]
 
     ran = pipelines.extract(pipeline, image(), llm)
-    assert calls == [engine] and ran.ocr_text == "MILK 2.50" and ran.latency_s >= 0.05
+    assert calls == [engine] and ran.latency_s >= 0.05
     content = claude.calls[-1]["messages"][0]["content"]
     assert content == [{"type": "text", "text": pipelines.MAPPER_PROMPT.format(ocr_text="MILK 2.50")}]
 

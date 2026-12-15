@@ -76,25 +76,19 @@ def spent_today() -> float:
 
 def open_image(data: bytes) -> tuple[Image.Image, str]:
     """Trust boundary: only real JPEG/PNG files of sane dimensions get past here."""
-    fmt = pixels = None
     try:
-        with Image.open(io.BytesIO(data)) as probe:
-            fmt, pixels = probe.format, probe.width * probe.height
-            probe.verify()
+        image = Image.open(io.BytesIO(data))
+        fmt, pixels = image.format, image.width * image.height
+        if pixels <= MAX_PIXELS and fmt in ("JPEG", "MPO", "PNG"):  # MPO: the JPEG variant phones write
+            image = ImageOps.exif_transpose(image).convert("RGB")  # decode now: the columns only read it
+            return image, "image/png" if fmt == "PNG" else "image/jpeg"
     except Image.DecompressionBombError:
         pixels = MAX_PIXELS + 1
     except Exception:  # Pillow raises many types on hostile input; all mean "not an image we accept"
-        fmt = None
-    if pixels and pixels > MAX_PIXELS:
+        pixels = 0
+    if pixels > MAX_PIXELS:
         raise HTTPException(413, f"The image is too large (more than {MAX_PIXELS // 1_000_000} megapixels).")
-    if fmt not in ("JPEG", "MPO", "PNG"):  # MPO is the JPEG variant many phone cameras write
-        raise HTTPException(415, "Upload a JPEG or PNG image.")
-    try:
-        # verify() leaves the file unusable, so decode again; load now so the columns only ever read it
-        image = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
-    except Exception:
-        raise HTTPException(415, "The image could not be decoded.") from None
-    return image, "image/png" if fmt == "PNG" else "image/jpeg"
+    raise HTTPException(415, "Upload a JPEG or PNG image.")
 
 
 def run_column(col: str, image: Image.Image) -> dict:
