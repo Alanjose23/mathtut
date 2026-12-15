@@ -29,8 +29,9 @@
 </header>
 <main>
   <p class="banner" role="note"><strong>Don't upload receipts with personal information.</strong>
-    Images are processed in memory and never stored on disk. A flagged receipt stays in memory only until
-    a reviewer saves a correction.</p>
+    Images are processed in memory; the OCR step writes a temporary copy that is deleted right away.
+    Extracted text is cached on the server until the first upload after midnight UTC. A flagged receipt stays
+    in memory only until a reviewer saves a correction.</p>
 
   <section aria-labelledby="upload-h">
     <h2 id="upload-h">Upload a receipt</h2>

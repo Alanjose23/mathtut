@@ -14,7 +14,7 @@ DOCS = [SimpleNamespace(id=f"d{i}", image=f"img{i}", gold={}, fields=("total",),
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     """Fake data/pipelines; records every extract and OCR call."""
-    calls = SimpleNamespace(extract=[], ocr=[])
+    calls = SimpleNamespace(extract=[], ocr=[], cache_file=None)
 
     def extract(pipeline, image, llm, ocr_text=None):
         calls.extract.append((pipeline, image, ocr_text))
@@ -27,7 +27,12 @@ def fake(tmp_path, monkeypatch):
 
     monkeypatch.setattr(run_eval, "RESULTS", tmp_path)
     monkeypatch.setattr(run_eval.data, "load_split", lambda name, limit=None: iter(DOCS[:limit]))
-    monkeypatch.setattr(run_eval.pipelines, "make_llm", lambda model, budget_usd: "llm")
+    def make_llm(model, budget_usd, cache_file):
+        calls.cache_file = cache_file
+        return "llm"
+
+    monkeypatch.setattr(run_eval.pipelines, "make_llm", make_llm)
+    monkeypatch.setattr(run_eval.pipelines, "config_id", lambda model: f"cfg-{model}")
     monkeypatch.setattr(run_eval.pipelines, "extract", extract)
     monkeypatch.setattr(run_eval.pipelines, "ocr", ocr)
     return calls
@@ -46,6 +51,15 @@ def test_run_is_resumable(fake, tmp_path):
     rows = raw(tmp_path, "cord-dev__B-haiku")
     assert [r["id"] for r in rows] == ["d0", "d1", "d2"]
     assert rows[0]["receipt"]["total"] == "10" and rows[0]["ocr_latency_s"] == 0.0
+    assert rows[0]["config"] == "cfg-haiku" and fake.cache_file == str(tmp_path / "llm_cache")
+
+
+def test_run_refuses_to_mix_settings(fake, tmp_path, monkeypatch):
+    run_eval.main(["run", "--split", "cord-dev", "--pipeline", "B", "--model", "haiku", "--limit", "1"])
+    monkeypatch.setattr(run_eval.pipelines, "config_id", lambda model: "new-prompt")
+    with pytest.raises(SystemExit, match="Delete .*cord-dev__B-haiku.jsonl or restore the old settings"):
+        run_eval.main(["run", "--split", "cord-dev", "--pipeline", "B", "--model", "haiku"])
+    assert len(fake.extract) == 1
 
 
 def test_budget_exceeded_stops_cleanly_and_keeps_rows(fake, tmp_path, monkeypatch, capsys):
@@ -146,7 +160,54 @@ def test_score_writes_csv_and_summary(fake, tmp_path, monkeypatch):
     assert table[2]["error"] == "bad" and "tokens_in" in table[0]
     assert seen[0] == run_eval.data.FIELDS["cord"]
     summary = (tmp_path / "summary.md").read_text()
-    assert "| B-open | 3 | 1 | 66.7 | 66.7 | 1.00 | n/a | n/a | 0.50 | 0.50 |" in summary
+    assert "| B-open | 3/3 | 1 | 66.7 | 66.7 | 1.00 | n/a | n/a | 0.50 | 0.50 |" in summary
+    assert "Incomplete" not in summary and "paddle at batch-1, open at batch-1" in summary
+
+
+def test_score_flags_incomplete_runs(fake, tmp_path, monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.setattr(run_eval.data, "load_gold", lambda split: [(d.id, {"total": "10"}) for d in DOCS])
+    run_eval.main(["run", "--split", "cord-dev", "--pipeline", "B", "--model", "haiku", "--limit", "1"])
+    run_eval.main(["run", "--split", "cord-dev", "--pipeline", "C", "--model", "haiku"])
+    run_eval.main(["score"])
+    summary = (tmp_path / "summary.md").read_text()
+    assert "| B-haiku | 1/3 |" in summary and "| C-haiku | 3/3 |" in summary
+    assert "\n\nIncomplete, so their numbers are not final: B-haiku (1/3).\n" in summary
+
+
+def test_score_refuses_mixed_settings(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(run_eval.data, "load_gold", lambda split: [(d.id, {"total": "10"}) for d in DOCS])
+    run_eval.main(["run", "--split", "cord-dev", "--pipeline", "B", "--model", "haiku", "--limit", "1"])
+    stale = {**raw(tmp_path, "cord-dev__B-haiku")[0], "id": "d1", "config": "old"}
+    run_eval.append_jsonl(tmp_path / "raw" / "cord-dev__B-haiku.jsonl", stale)
+    with pytest.raises(SystemExit, match="cord-dev__B-haiku.jsonl mixes rows"):
+        run_eval.main(["score"])
+
+
+def test_run_stats_gpu_cost_from_best_throughput():
+    # A-open, paddle measured at 1,800 pages/h: $3.60/h / 1,800 x 1,000 = $2; open has no throughput row,
+    # so it stays batch-1: 2 s/page at $3.60/h = $2 per 1,000 pages.
+    best = {"paddle": {"concurrency": 8, "pages_per_hour": 1800.0}}
+    stats = run_eval.run_stats("A", "open", rows(0.0, [3.0, 3.0], 1.0), [{}, {}], 3.6, best)
+    assert stats["usd_per_1k_gpu"] == pytest.approx(4.0)
+    # Hosted model with pipeline B: no GPU stage, so a throughput row changes nothing.
+    assert run_eval.run_stats("B", "haiku", rows(0.001, [3.0], 0.0), [{}], 3.6, best)["usd_per_1k_gpu"] == 0
+
+
+def test_throughput_appends_rows_and_best_wins(fake, tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr(run_eval.pipelines, "encode_image", lambda image: f"b64 {image}")
+    monkeypatch.setattr(run_eval.pipelines, "_open_call", lambda *a: opened.append(a) or ("{}", 1, 1))
+    run_eval.main(["throughput", "--stage", "paddle", "--split", "cord-dev", "--concurrency", "2"])
+    run_eval.main(["throughput", "--stage", "open", "--split", "cord-dev", "--concurrency", "4",
+                   "--limit", "2"])
+    assert sorted(fake.ocr) == [("paddle", "img0"), ("paddle", "img1"), ("paddle", "img2")]
+    assert sorted(a[2] for a in opened) == ["b64 img0", "b64 img1"] and fake.extract == []
+    rows_ = [json.loads(line) for line in (tmp_path / "throughput.jsonl").read_text().splitlines()]
+    assert [(r["stage"], r["concurrency"], r["pages"]) for r in rows_] == [("paddle", 2, 3), ("open", 4, 2)]
+    slower = {**rows_[0], "concurrency": 1, "pages_per_hour": 1.0}
+    run_eval.append_jsonl(tmp_path / "throughput.jsonl", slower)
+    assert run_eval.best_throughput()["paddle"]["concurrency"] == 2
 
 
 def test_calibrate_writes_table(tmp_path, monkeypatch):

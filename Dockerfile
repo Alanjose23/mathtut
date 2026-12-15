@@ -16,6 +16,8 @@ RUN uv sync --frozen --no-dev
 
 # Secrets (ANTHROPIC_API_KEY, DEMO_REVIEW_TOKEN, ...) come from the platform's secret store at run time.
 # Behind a load balancer, set FORWARDED_ALLOW_IPS to its address ranges (never "*") so rate limits see real IPs.
+# Run with /tmp on tmpfs (a Dockerfile can't mount it) so Tesseract's temporary image copy never reaches disk:
+#   docker run --tmpfs /tmp:size=256m ...   On a cloud platform, mount an in-memory volume at /tmp instead.
 RUN useradd --create-home --uid 10001 demo && mkdir data && chown demo data
 USER demo
 ENV PATH="/app/.venv/bin:$PATH"

@@ -1,6 +1,7 @@
 """Eval CLI. Run each pipeline once, save raw outputs keyed by document id, then score offline.
 
   python evals/run_eval.py ocr --engine paddle --split cord-dev        # GPU session, before pipeline A
+  python evals/run_eval.py throughput --stage paddle --split cord-dev --concurrency 8   # GPU session
   python evals/run_eval.py run --split cord-dev --pipeline C --model haiku --budget 1
   python evals/run_eval.py score --gpu-usd-per-hour 0.80
   python evals/run_eval.py calibrate --split cord-dev
@@ -15,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -66,9 +68,13 @@ def cmd_ocr(args) -> None:
 def cmd_run(args) -> None:
     path = RESULTS / "raw" / f"{args.split}__{args.pipeline}-{args.model}.jsonl"
     done = read_jsonl(path)
+    config = pipelines.config_id(args.model)
+    if any(r.get("config") != config for r in done.values()):
+        sys.exit(f"{path} holds rows made with other settings (prompt, model, effort, max tokens, schema).\n"
+                 f"Delete {path} or restore the old settings.")
     engine = pipelines.OCR_ENGINE.get(args.pipeline)
     ocr_rows = read_jsonl(ocr_path(engine, args.split)) if engine else {}
-    llm = pipelines.make_llm(args.model, args.budget)
+    llm = pipelines.make_llm(args.model, args.budget, str(RESULTS / "llm_cache"))
     n = 0
     try:
         for doc in data.load_split(args.split, args.limit):  # one page at a time: that is what p50/p95 mean
@@ -86,7 +92,7 @@ def cmd_run(args) -> None:
                 "id": doc.id, "receipt": ex.receipt.model_dump() if ex.receipt is not None else None,
                 "error": ex.error, "cost_usd": ex.cost_usd, "latency_s": ex.latency_s + ocr_s,
                 "ocr_latency_s": ocr_s, "tokens_in": ex.tokens_in, "tokens_out": ex.tokens_out,
-                "prompt_version": pipelines.PROMPT_VERSION,
+                "prompt_version": pipelines.PROMPT_VERSION, "config": config,
             })
             n += 1
     except BudgetExceeded as e:
@@ -108,21 +114,32 @@ def score_doc(split: str, row: dict, gold: dict) -> dict[str, float]:
     return metrics.score_document(to_receipt(row), gold, fields, dayfirst)
 
 
-def run_stats(pipeline: str, model: str, rows: list[dict], scores: list[dict], gpu_usd_per_hour):
+def best_throughput() -> dict[str, dict]:
+    """Fastest measured row per GPU stage ("paddle", "open") from `throughput` runs."""
+    path = RESULTS / "throughput.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return {r["stage"]: r for r in sorted(rows, key=lambda r: r["pages_per_hour"])}
+
+
+def run_stats(pipeline: str, model: str, rows: list[dict], scores: list[dict], gpu_usd_per_hour, best=None):
     """Means of every score column plus cost per 1,000 pages and latency percentiles."""
     stats = {"n": len(rows), "errors": sum(bool(r["error"]) for r in rows)}
     for key in dict.fromkeys(k for s in scores for k in s):
         stats[key] = statistics.mean(s[key] for s in scores if key in s)
     stats["usd_per_1k_hosted"] = 1000 * statistics.mean(r["cost_usd"] for r in rows)
-    # GPU-seconds per page: PaddleOCR (pipeline A) plus the self-hosted model's own time.
-    gpu_s = [(r["ocr_latency_s"] if pipeline == "A" else 0.0)
-             + (r["latency_s"] - r["ocr_latency_s"] if model == "open" else 0.0) for r in rows]
-    if pipeline != "A" and model != "open":
-        gpu = 0.0
-    elif gpu_usd_per_hour is None:
+    # GPU stages: PaddleOCR (pipeline A) and the self-hosted model, each with its GPU-seconds per page.
+    stages = {"paddle": [r["ocr_latency_s"] for r in rows]} if pipeline == "A" else {}
+    if model == "open":
+        stages["open"] = [r["latency_s"] - r["ocr_latency_s"] for r in rows]
+    best = best or {}
+    if stages and gpu_usd_per_hour is None:
         gpu = None  # unknown price: show n/a rather than a made-up number
     else:
-        gpu = statistics.mean(gpu_s) * gpu_usd_per_hour / 3600 * 1000
+        # Best measured batch throughput when there is one, else pages timed one at a time (batch-1).
+        # shortcut: "open" throughput is timed on image->JSON calls (pipeline B) and also applied to A/C's
+        # shorter text mapping, which overstates their GPU cost; time per pipeline if A/C-open matter.
+        gpu = sum(gpu_usd_per_hour / best[s]["pages_per_hour"] * 1000 if s in best
+                  else statistics.mean(secs) * gpu_usd_per_hour / 3600 * 1000 for s, secs in stages.items())
     stats["usd_per_1k_gpu"] = gpu
     stats["usd_per_1k_total"] = None if gpu is None else stats["usd_per_1k_hosted"] + gpu
     latencies = [r["latency_s"] for r in rows]
@@ -153,7 +170,9 @@ def log_mlflow(name: str, split: str, pipeline: str, model: str, rows, stats, cs
 
 def cmd_score(args) -> None:
     tables: dict[str, list[str]] = {}
+    incomplete: dict[str, list[str]] = {}
     runs = []
+    best = best_throughput()
     for path in sorted((RESULTS / "raw").glob("*.jsonl")):
         split, run = path.stem.split("__")
         pipeline, model = run.split("-", 1)
@@ -161,6 +180,8 @@ def cmd_score(args) -> None:
         rows = list(read_jsonl(path).values())
         if not rows:
             continue
+        if len({r.get("config") for r in rows}) > 1:
+            sys.exit(f"{path} mixes rows made with different settings; delete it and run it again.")
         scores = [score_doc(split, r, gold[r["id"]]) for r in rows]
         columns = list(dict.fromkeys(k for s in scores for k in s))
         csv_path = RESULTS / f"{path.stem}.csv"
@@ -169,27 +190,53 @@ def cmd_score(args) -> None:
                                         *columns], extrasaction="ignore")
             writer.writeheader()
             writer.writerows({**r, **s} for r, s in zip(rows, scores, strict=True))
-        stats = run_stats(pipeline, model, rows, scores, args.gpu_usd_per_hour)
+        stats = run_stats(pipeline, model, rows, scores, args.gpu_usd_per_hour, best)
+        coverage = f"{len(rows)}/{len(gold)}"
+        if len(rows) < len(gold):
+            incomplete.setdefault(split, []).append(f"{run} ({coverage})")
         if split not in tables:
             tables[split] = [f"\n## {split}\n",
                              "| run | n | errors | " + " | ".join(f"{c} %" for c in columns)
                              + " | $/1k hosted | $/1k GPU | $/1k total | p50 s | p95 s |",
                              "|---" * (len(columns) + 8) + "|"]
         tables[split].append(
-            f"| {run} | {stats['n']} | {stats['errors']} | "
+            f"| {run} | {coverage} | {stats['errors']} | "
             + " | ".join(fmt(stats.get(c), 100, 1) for c in columns)
             + f" | {fmt(stats['usd_per_1k_hosted'])} | {fmt(stats['usd_per_1k_gpu'])}"
             + f" | {fmt(stats['usd_per_1k_total'])} | {fmt(stats['p50_latency_s'])}"
             + f" | {fmt(stats['p95_latency_s'])} |")
         runs.append((path.stem, split, pipeline, model, rows, stats, csv_path))
+    for split, names in incomplete.items():
+        tables[split] += ["", f"Incomplete, so their numbers are not final: {', '.join(names)}."]
     gpu = "not given, so GPU cost is n/a" if args.gpu_usd_per_hour is None else f"${args.gpu_usd_per_hour}/h"
-    header = ["# Eval summary", "", "Scores are % of documents (line items: mean F1 x 100). "
-              f"Latency includes OCR. GPU price: {gpu}."]
+    basis = ", ".join(f"{s} at best batch {best[s]['concurrency']}" if s in best else f"{s} at batch-1"
+                      for s in ("paddle", "open"))
+    header = ["# Eval summary", "", "Scores are % of documents (line items: mean F1 x 100); n is documents "
+              f"done / in the split. Latency includes OCR. GPU price: {gpu}; GPU throughput: {basis}."]
     lines = header + [line for table in tables.values() for line in table]
     (RESULTS / "summary.md").write_text("\n".join(lines) + "\n")
     print(f"Wrote {RESULTS / 'summary.md'}")
     for run in runs:  # after summary.md, so a tracking-server outage loses no results
         log_mlflow(*run)
+
+
+def cmd_throughput(args) -> None:
+    """Pages per hour at one concurrency, uncached. GPU cost per 1,000 pages uses the best one."""
+    docs = list(data.load_split(args.split, args.limit))  # images loaded before the clock starts
+    open_id = pipelines.MODELS["open"]["id"]
+    page = {"paddle": lambda doc: pipelines.ocr("paddle", doc.image),
+            # the call extract() makes for pipeline B, minus the cache (a cache hit would time nothing)
+            "open": lambda doc: pipelines._open_call(open_id, pipelines.IMAGE_PROMPT,
+                                                     pipelines.encode_image(doc.image), pipelines.SCHEMA,
+                                                     pipelines.EFFORT, pipelines.MAX_TOKENS)}[args.stage]
+    start = time.perf_counter()
+    with ThreadPoolExecutor(args.concurrency) as pool:
+        list(pool.map(page, docs))
+    seconds = time.perf_counter() - start
+    row = {"stage": args.stage, "concurrency": args.concurrency, "pages": len(docs), "seconds": seconds,
+           "pages_per_hour": len(docs) / seconds * 3600}
+    append_jsonl(RESULTS / "throughput.jsonl", row)
+    print(f"{args.stage} at concurrency {args.concurrency}: {row['pages_per_hour']:.0f} pages/hour")
 
 
 def gold_receipts(split: str) -> list[Receipt]:
@@ -261,6 +308,12 @@ def main(argv=None) -> None:
     p.add_argument("--split", required=True, choices=data.SPLITS)
     p.add_argument("--limit", type=int)
     p.set_defaults(func=cmd_ocr)
+    p = sub.add_parser("throughput", help="GPU pages per hour at a given concurrency (GPU session)")
+    p.add_argument("--stage", required=True, choices=["paddle", "open"])
+    p.add_argument("--split", required=True, choices=data.SPLITS)
+    p.add_argument("--concurrency", required=True, type=int)
+    p.add_argument("--limit", type=int)
+    p.set_defaults(func=cmd_throughput)
     p = sub.add_parser("score", help="score every raw file; write CSVs and summary.md")
     p.add_argument("--gpu-usd-per-hour", type=float, help="GPU rental price, for self-hosted $/1k pages")
     p.set_defaults(func=cmd_score)

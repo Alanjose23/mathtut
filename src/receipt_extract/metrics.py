@@ -1,6 +1,7 @@
 import json
 import re
 from collections.abc import Sequence
+from datetime import datetime
 from decimal import Decimal
 
 import numpy as np
@@ -48,8 +49,12 @@ def text_score(pred, gold) -> float:
 
 
 def normalize_date(text, dayfirst: bool = True) -> str | None:
+    s = str(text)
     try:
-        return dateparser.parse(str(text), dayfirst=dayfirst).date().isoformat()
+        # A year-first date is ISO order (dayfirst would read '2019-01-02' as 1 Feb). A fixed default
+        # keeps partial dates ('Jan-2019') from being filled in from today's date.
+        return dateparser.parse(s, dayfirst=dayfirst and not re.match(r"\s*\d{4}", s),
+                                default=datetime(1900, 1, 1)).date().isoformat()
     except (ValueError, OverflowError):
         return None
 
@@ -63,10 +68,14 @@ def line_item_f1(pred_items: list[dict], gold_items: list[dict], min_name_simila
     sim = np.array([[Levenshtein.normalized_similarity(normalize_text(p.get("description")),
                                                        normalize_text(g.get("description")))
                      for g in gold_items] for p in pred_items])
-    rows, cols = linear_sum_assignment(-sim)  # maximize total name similarity
-    correct = sum(1 for r, c in zip(rows, cols, strict=True)
-                  if sim[r, c] >= min_name_similarity
-                  and parse_amount(pred_items[r].get("amount")) == parse_amount(gold_items[c].get("amount")))
+    gold_amounts = [parse_amount(g.get("amount")) for g in gold_items]
+    same_amount = np.array([[parse_amount(p.get("amount")) == a for a in gold_amounts] for p in pred_items])
+    match = (sim >= min_name_similarity) & same_amount
+    # Most correct pairs first, then name similarity: pairing by name alone ties on repeated names
+    # ('Kopi Susu' at 19.000 and 38.000) and could pair them crosswise, making the score depend on order.
+    # A match must outweigh any similarity total, which is at most min(sim.shape) <= sim.size.
+    rows, cols = linear_sum_assignment(-(sim.size * match + sim))
+    correct = int(match[rows, cols].sum())
     precision, recall = correct / len(pred_items), correct / len(gold_items)
     f1 = 2 * precision * recall / (precision + recall) if correct else 0.0
     return {"precision": precision, "recall": recall, "f1": f1}
@@ -149,7 +158,8 @@ def score_document(pred: Receipt | None, gold: dict, fields: Sequence[str],
             scores[f] = float(normalize_text(p) == normalize_text(g))
             scores[f + "_soft"] = text_score(p, g)
         elif f == "date":
-            scores[f] = float(normalize_date(p, dayfirst) == normalize_date(g, dayfirst))
+            # an unreadable date falls back to its raw text, so 'N/A' never equals a missing (None) date
+            scores[f] = float((normalize_date(p, dayfirst) or p) == (normalize_date(g, dayfirst) or g))
         elif f == "line_items":
             f1 = line_item_f1([i.model_dump() for i in p], g or [])
             scores |= {"line_items_f1": f1["f1"], "line_items_precision": f1["precision"],

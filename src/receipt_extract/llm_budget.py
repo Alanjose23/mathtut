@@ -1,7 +1,11 @@
 import hashlib
 import json
 import shelve
+import threading
 import time
+
+# shelve files can't be opened twice at once; hold this only around the short disk steps, never the call
+_cache_lock = threading.Lock()
 
 
 class BudgetExceeded(RuntimeError):
@@ -25,21 +29,23 @@ class TrackedLLM:
 
     def __call__(self, **request):
         key = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
-        with shelve.open(self.cache_file) as cache:
+        with _cache_lock, shelve.open(self.cache_file) as cache:
             if key in cache:  # re-running an eval costs nothing and gives identical output
                 return cache[key]
-            if self.spent >= self.budget:
-                raise BudgetExceeded(f"Spent ${self.spent:.2f} of ${self.budget:.2f}")
-            start = time.perf_counter()
-            text, tokens_in, tokens_out = self.call(**request)
-            cost = tokens_in / 1e6 * self.price_in + tokens_out / 1e6 * self.price_out
-            self.spent += cost
-            result = {
-                "text": text,
-                "tokens_in": tokens_in,
-                "tokens_out": tokens_out,
-                "cost_usd": cost,
-                "latency_s": time.perf_counter() - start,
-            }
-            cache[key] = result
-            return result
+        if self.spent >= self.budget:
+            raise BudgetExceeded(f"Spent ${self.spent:.2f} of ${self.budget:.2f}")
+        start = time.perf_counter()
+        text, tokens_in, tokens_out = self.call(**request)
+        cost = tokens_in / 1e6 * self.price_in + tokens_out / 1e6 * self.price_out
+        result = {
+            "text": text,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "cost_usd": cost,
+            "latency_s": time.perf_counter() - start,
+        }
+        with _cache_lock:
+            self.spent += cost  # under the lock: two concurrent calls must not lose one's cost
+            with shelve.open(self.cache_file) as cache:
+                cache[key] = result
+        return result

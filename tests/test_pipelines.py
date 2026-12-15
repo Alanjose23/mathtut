@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 import time
@@ -47,7 +48,7 @@ def image(size=(400, 800)):
 def test_claude_request_shape_and_cost(claude, cache):
     out = pipelines.extract("B", image(), pipelines.make_llm("opus", 1.0, cache))
     (kwargs,) = claude.calls
-    assert kwargs["model"] == "claude-opus-5-5" and kwargs["max_tokens"] == 16000
+    assert kwargs["model"] == "claude-opus-5-5" and kwargs["max_tokens"] == 4096
     assert not {"temperature", "top_p", "top_k", "thinking"} & kwargs.keys()
     assert kwargs["output_config"] == {
         "effort": "low", "format": {"type": "json_schema", "schema": pipelines.SCHEMA}}
@@ -160,6 +161,7 @@ def test_paddle_ocr_request(monkeypatch):
     ((base_url, body),) = sent
     image_block, text_block = body["messages"][0]["content"]
     assert base_url == "http://gpu:8080" and body["model"] == "PaddlePaddle/PaddleOCR-VL-1.6"
+    assert body["max_tokens"] == 4096  # a stuck 0.9B model must not run to the context limit
     assert image_block["type"] == "image_url" and text_block == {"type": "text", "text": "OCR:"}
 
 
@@ -181,3 +183,24 @@ def test_chat_completion_posts_json(monkeypatch):
     assert pipelines._chat_completion("http://gpu:8000/", {"a": 1}) == {"ok": True}
     (request,) = seen
     assert request.full_url == "http://gpu:8000/v1/chat/completions" and json.loads(request.data) == {"a": 1}
+
+
+def test_config_id_changes_with_prompt_and_model(monkeypatch):
+    base = pipelines.config_id("opus")
+    assert len(base) == 12 and base != pipelines.config_id("haiku")
+    monkeypatch.setitem(pipelines.MODELS["opus"], "id", "claude-opus-6")
+    assert pipelines.config_id("opus") != base
+    monkeypatch.undo()
+    monkeypatch.setattr(pipelines, "MAPPER_PROMPT", pipelines.MAPPER_PROMPT + " ")
+    assert pipelines.config_id("opus") != base
+
+
+def test_cache_inputs_are_pinned():
+    # The LLM cache key hashes the schema and the encoded image. If a pydantic, anthropic or Pillow upgrade
+    # changes either, every cache key changes and the next eval re-pays a whole pass: fail here first.
+    schema = json.dumps(pipelines.SCHEMA, sort_keys=True).encode()
+    assert hashlib.sha256(schema).hexdigest() == (
+        "df1e528f6fb6b5ef4fbeeafd9127b898b3a5909b01aff66c06c086cd10e0474e")
+    gradient = Image.linear_gradient("L").resize((1600, 40))  # wider than 1568: takes the downsize path
+    assert hashlib.sha256(pipelines.encode_image(gradient).encode()).hexdigest() == (
+        "4486a39f70098d41585ace3adc8480df7e41e853d3840db521e6624f008d13b3")

@@ -7,6 +7,7 @@ from receipt_extract.metrics import (
     RULES,
     cord_gold,
     line_item_f1,
+    normalize_date,
     parse_amount,
     score_document,
     validation_problems,
@@ -64,6 +65,38 @@ def test_line_item_f1_tolerates_missing_keys():
     assert line_item_f1(pred, gold) == {"precision": 0.5, "recall": 0.5, "f1": 0.5}
     assert line_item_f1([], []) == {"precision": 1.0, "recall": 1.0, "f1": 1.0}
     assert line_item_f1(pred, [])["f1"] == 0.0
+
+
+def test_line_item_f1_ignores_order_of_repeated_names():
+    # cord-test-063: the same name at two prices used to pair crosswise and score 0.0 when reversed
+    gold = [{"description": "Kopi Susu Kampung.", "amount": "19.000"},
+            {"description": "Kopi Susu Kampung.", "amount": "38.000"}]
+    assert line_item_f1(gold[::-1], gold)["f1"] == 1.0
+
+
+@pytest.mark.parametrize("text, dayfirst, expected", [
+    ("2019-01-02", True, "2019-01-02"),  # ISO stays year-month-day even when dayfirst
+    (" 2019/01/02", True, "2019-01-02"),
+    ("02/01/2019", True, "2019-01-02"),
+    ("02/01/2019", False, "2019-02-01"),
+    ("Jan-2019", True, "2019-01-01"),  # missing day comes from a fixed default, not today
+    ("4 Dec", True, "1900-12-04"),
+    ("N/A", True, None),
+    (None, True, None),
+])
+def test_normalize_date(text, dayfirst, expected):
+    assert normalize_date(text, dayfirst) == expected
+
+
+@pytest.mark.parametrize("pred, gold, expected", [
+    (None, None, 1.0),
+    ("N/A", None, 0.0),  # an unreadable date is not a missing date
+    (None, "N/A", 0.0),
+    ("N/A", "N/A", 1.0),
+    ("2018-12-04", "04/12/2018", 1.0),
+])
+def test_score_document_date(pred, gold, expected):
+    assert score_document(Receipt(date=pred), {"date": gold}, ("date",))["date"] == expected
 
 
 def _gt(gt_parse: dict) -> str:
@@ -146,3 +179,23 @@ def test_score_document_sroie():
     assert score_document(pred, gold, SROIE_FIELDS, dayfirst=False)["date"] == 0.0
     with pytest.raises(ValueError):
         score_document(pred, gold, ("total", "colour"))
+
+
+
+
+def test_line_item_f1_maximizes_matches_on_long_chains(monkeypatch):
+    # All 16 pairs Pi-Gi match at sim 0.8. The shifted pairing P(i+1)-Gi also matches, at sim 1.0, but only
+    # 15 times. With a small fixed match weight w, 15(w+1) beats 16(w+0.8) once w < 0.2*16 - 1, so the
+    # Hungarian step would drop a correct item. Weighting matches by sim.size keeps all 16.
+    k = 16
+    sims = {(f"P{i}", f"G{i}"): 0.8 for i in range(k)} | {(f"P{i + 1}", f"G{i}"): 1.0 for i in range(k - 1)}
+
+    class FakeLevenshtein:
+        @staticmethod
+        def normalized_similarity(p, g):
+            return sims.get((p, g), 0.0)
+
+    monkeypatch.setattr("receipt_extract.metrics.Levenshtein", FakeLevenshtein)
+    pred = [{"description": f"P{i}", "amount": "1"} for i in range(k)]
+    gold = [{"description": f"G{i}", "amount": "1"} for i in range(k)]
+    assert line_item_f1(pred, gold)["f1"] == 1.0
